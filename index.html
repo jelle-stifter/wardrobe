@@ -75,8 +75,7 @@ dialog .in{padding:18px;overflow:auto;max-height:92vh}
 </nav>
 <main>
   <!-- PICK -->
-  <div id="backupBanner" class="card hidden" style="background:#fff7e6;border-color:#f0d9a8"></div>
-  <section id="tab-pick">
+    <section id="tab-pick">
     <div class="card">
       <h2>What's the weather?</h2>
       <div class="chips" id="wxChips"></div>
@@ -101,10 +100,9 @@ dialog .in{padding:18px;overflow:auto;max-height:92vh}
   <section id="tab-style" class="hidden">
     <div class="card"><h2>What I've learned about your style</h2><div id="styleInfo"></div></div>
     <div class="card">
-      <h2>Backup</h2>
-      <p class="muted">Your clothes are saved on this device. Save a backup to Google Drive, iCloud or your email now and then, so you never have to add them again.</p><p class="muted" id="backupStatus"></p>
-      <div class="row"><button class="btn sec" id="exportBtn">💾 Save backup</button><button class="btn sec" id="importBtn">Restore backup</button></div>
-      <input type="file" id="importFile" accept="application/json" class="hidden">
+      <h2>Saved on this phone</h2>
+      <p class="muted">Everything you add is saved on this device straight away, with a second safety copy. Nothing goes online.</p>
+      <p class="muted" id="storeInfo"></p>
     </div>
     <div class="card">
       <h2>Reset learning</h2>
@@ -348,7 +346,7 @@ function generate(lockOverrides={}){
 async function logEvent(kind,parts){
   learn.log.push({t:Date.now(),kind,cat:sel.cat,ids:parts.map(p=>p.id),colors:parts.map(p=>p.color),temp:sel.temp,wx:[...sel.wx]});
   if(learn.log.length>5000)learn.log.splice(0,learn.log.length-5000);
-  await DB.set('learn',learn);computeScores();
+  await DB.set('learn',learn);computeScores();markChanged();
 }
 
 $('#pickBtn').onclick=()=>{current={lock:{},history:[]};pickNew()};
@@ -496,53 +494,48 @@ function renderStyle(){
   if(cp.length)out.push(`<h3 style="font-size:15px;margin:18px 0 6px">Colour combos</h3>`+cp.slice(0,8).map(([k,v])=>`<div class="styleRow"><span style="width:auto">${k.split('|').map(n=>`<span class="dot" style="background:${colorCss(n)}"></span>`).join('')} ${k.replace('|',' + ')}</span><span>${v>0?'👍':'👎'}</span></div>`).join(''));
   $('#styleInfo').innerHTML=out.join('');
 }
-/* ---------- backups ----------
-   Data lives in IndexedDB (saved instantly, survives crashes). Two extra safety nets:
-   1) ask the browser to never auto-clear it (navigator.storage.persist)
-   2) remind to save a backup file after changes, at most once every 7 days or after 5 new items */
-let meta={lastBackup:0,changes:0};
-async function markChanged(){meta.changes++;await DB.set('meta',meta);renderBackup()}
-function renderBackup(){
-  const days=meta.lastBackup?Math.floor((Date.now()-meta.lastBackup)/864e5):null;
-  $('#backupStatus').textContent=meta.lastBackup?`Last backup: ${days===0?'today':days+' day(s) ago'}${meta.changes?`, ${meta.changes} change(s) since`:''}.`:'No backup yet.';
-  const due=items.length&&meta.changes&&(meta.changes>=5||!meta.lastBackup||days>=7);
-  const b=$('#backupBanner');b.classList.toggle('hidden',!due);
-  if(due)b.innerHTML=`<div class="row"><div style="flex:2"><b>Back up your wardrobe</b><br><span class="muted">${meta.changes} change(s) since your last backup.</span></div><button class="btn small" onclick="saveBackup()">💾 Save</button></div>`;
+/* ---------- local safety ----------
+   Main copy: IndexedDB. Second copy: a snapshot in Cache Storage, rewritten after every change.
+   If the main copy is ever empty or broken, the app restores from the snapshot on start.
+   The browser is also asked to keep this data permanently (storage.persist). Nothing leaves the device. */
+const SNAP='wardrobe-safety', SNAP_URL='./__wardrobe-snapshot.json';
+let snapT;
+function markChanged(){clearTimeout(snapT);snapT=setTimeout(writeSnapshot,500)}
+async function writeSnapshot(){
+  if(!('caches' in window))return;
+  try{const c=await caches.open(SNAP);await c.put(SNAP_URL,new Response(JSON.stringify({saved:Date.now(),items,learn}),{headers:{'content-type':'application/json'}}))}catch(e){}
 }
-window.saveBackup=async()=>{
-  const name='wardrobe-backup-'+new Date().toISOString().slice(0,10)+'.json';
-  const blob=new Blob([JSON.stringify({v:1,saved:Date.now(),items,learn})],{type:'application/json'});
-  const file=new File([blob],name,{type:'application/json'});
-  try{
-    if(navigator.canShare&&navigator.canShare({files:[file]})){await navigator.share({files:[file],title:'Wardrobe backup'})}
-    else{const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click()}
-  }catch(e){if(e.name==='AbortError')return;const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download=name;a.click()}
-  meta.lastBackup=Date.now();meta.changes=0;await DB.set('meta',meta);renderBackup();toast('Backup saved');
-};
-$('#exportBtn').onclick=()=>saveBackup();
-$('#importBtn').onclick=()=>$('#importFile').click();
-$('#importFile').onchange=async e=>{
-  try{const d=JSON.parse(await e.target.files[0].text());
-    for(const i of d.items||[])await DB.put(i);
-    if(d.learn&&Array.isArray(d.learn.log)){const have=new Set(learn.log.map(e=>e.t+e.kind+e.ids));learn.log=[...learn.log,...d.learn.log.filter(e=>e.kind&&!have.has(e.t+e.kind+e.ids))].sort((a,b)=>a.t-b.t);await DB.set('learn',learn);computeScores()}
-    items=await DB.all();renderStyle();renderCloset();toast(`Restored ${d.items.length} items`);
-  }catch(err){toast('That file did not work')}
-  e.target.value='';
-};
-$('#resetLearn').onclick=async()=>{learn={log:[]};await DB.set('learn',learn);computeScores();renderStyle();toast('Learning reset')};
+async function readSnapshot(){
+  if(!('caches' in window))return null;
+  try{const r=await (await caches.open(SNAP)).match(SNAP_URL);return r?await r.json():null}catch(e){return null}
+}
+async function renderStoreInfo(){
+  let t='';
+  if(navigator.storage&&navigator.storage.persisted){t=(await navigator.storage.persisted())?'✓ Your browser will keep this data permanently.':'Tip: add the app to your home screen so your browser keeps the data permanently.'}
+  $('#storeInfo').textContent=t;
+}
+$('#resetLearn').onclick=async()=>{learn={log:[]};await DB.set('learn',learn);computeScores();renderStyle();markChanged();toast('Learning reset')};
 
 /* ---------- boot ---------- */
 (async()=>{
-  await DB.open();
-  items=await DB.all();
-  learn=(await DB.get('learn'))||learn;
+  let dbOk=true;
+  try{await DB.open();items=await DB.all();learn=(await DB.get('learn'))||learn}catch(e){dbOk=false;console.error(e)}
+  if(!items.length){
+    const snap=await readSnapshot();
+    if(snap&&snap.items&&snap.items.length){
+      items=snap.items;learn=snap.learn||learn;
+      if(dbOk){for(const i of items)await DB.put(i);await DB.set('learn',learn)}
+      setTimeout(()=>toast(`Restored ${items.length} items from the safety copy`),300);
+    }
+  }
   if(!Array.isArray(learn.log))learn={log:[]};
   learn.log=learn.log.filter(e=>e.kind);computeScores();
-  const s=await DB.get('sel');if(s)sel={wx:new Set(s.wx),temp:s.temp,cat:s.cat};
+  const s=dbOk?await DB.get('sel'):null;if(s)sel={wx:new Set(s.wx),temp:s.temp,cat:s.cat};
   renderPickControls();renderCloset();
-  meta=(await DB.get('meta'))||meta;renderBackup();
+  if(items.length)writeSnapshot();
   if('serviceWorker' in navigator&&location.protocol==='https:')navigator.serviceWorker.register('sw.js').catch(()=>{});
-  if(navigator.storage&&navigator.storage.persist)navigator.storage.persist().catch(()=>{});
+  if(navigator.storage&&navigator.storage.persist)await navigator.storage.persist().catch(()=>{});
+  renderStoreInfo();
 })();
 </script>
 </body>
